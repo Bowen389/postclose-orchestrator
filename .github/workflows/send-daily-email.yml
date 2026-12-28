@@ -1,0 +1,115 @@
+name: 每日盘后日报邮件（top / meitian / ranker-brake）
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: '目标日期 YYYY-MM-DD（留空默认北京时间当日）'
+        required: false
+        default: ''
+      wait_seconds:
+        description: '报告未就绪时最多等待秒数'
+        required: false
+        default: '300'
+
+permissions:
+  contents: read
+
+jobs:
+  send-email:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -q markdown
+      - name: Fetch reports and email via QQ SMTP
+        env:
+          GH_ACTIONS_PAT: ${{ secrets.GH_ACTIONS_PAT }}
+          QQ_SMTP_PASS: ${{ secrets.QQ_SMTP_PASS }}
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_WAIT: ${{ inputs.wait_seconds || '300' }}
+        run: |
+          python3 - <<'PY'
+          import base64, datetime as dt, json, os, smtplib, sys, time, urllib.error, urllib.request
+          import markdown
+          from email.header import Header
+          from email.mime.application import MIMEApplication
+          from email.mime.multipart import MIMEMultipart
+          from email.mime.text import MIMEText
+
+          SENDER = "846944611@qq.com"
+          TO = ["846944611@qq.com", "568774709@qq.com"]
+          REPOS = [
+              ("top", "Bowen389/top", "scan.yml", "TOP · 六策略盘后预选"),
+              ("meitian", "Bowen389/meitian", "daily.yml", "MEITIAN · 机构净买/FORE/龙空龙"),
+              ("ranker-brake", "Bowen389/ranker-brake", "brake.yml", "RANKER-BRAKE · 策略温度刹车"),
+          ]
+
+          def gh_get(path, token):
+              for tok in ([token, ""] if token else [""]):
+                  hdr = {"Accept": "application/vnd.github+json", "User-Agent": "daily-mail"}
+                  if tok: hdr["Authorization"] = f"Bearer {tok}"
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com{path}", headers=hdr), timeout=20) as r:
+                          return r.status, json.loads(r.read().decode())
+                  except urllib.error.HTTPError as e:
+                      if tok and e.code in (401, 403): continue
+                      return e.code, None
+                  except Exception:
+                      return -1, None
+              return -1, None
+
+          def get_md(repo, path, token):
+              st, d = gh_get(f"/repos/{repo}/contents/{path}?ref=main", token)
+              if st == 200 and isinstance(d, dict) and "content" in d:
+                  return True, base64.b64decode(d["content"]).decode("utf-8", "replace"), d.get("html_url", "")
+              return False, "", f"https://github.com/{repo}/blob/main/{path}"
+
+          smtp_pass = os.environ.get("QQ_SMTP_PASS", "").strip()
+          if not smtp_pass: sys.exit("ERROR: QQ_SMTP_PASS secret missing")
+          token = os.environ.get("GH_ACTIONS_PAT", "").strip()
+          now_bj = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+          date = os.environ.get("INPUT_DATE", "").strip() or now_bj.strftime("%Y-%m-%d")
+          deadline = time.time() + int(os.environ.get("INPUT_WAIT", "300") or 300)
+
+          while True:
+              items, wait = [], False
+              for short, repo, wf, title in REPOS:
+                  ok, md, url = get_md(repo, f"reports/{date}.md", token)
+                  _, rdata = gh_get(f"/repos/{repo}/actions/workflows/{wf}/runs?per_page=1", token)
+                  run_st = (rdata or {}).get("workflow_runs", [{}])[0].get("status", "")
+                  if not ok or run_st in ("queued", "in_progress"): wait = True
+                  items.append([short, repo, title, ok, md, url])
+              if not wait or time.time() >= deadline:
+                  for it in items:
+                      if not it[3]:
+                          _, it[4], it[5] = get_md(it[1], "reports/latest.md", token)
+                  break
+              time.sleep(min(20, max(1, int(deadline - time.time()))))
+
+          ready = sum(1 for x in items if x[3])
+          msg = MIMEMultipart("mixed")
+          msg["From"], msg["To"] = SENDER, ", ".join(TO)
+          msg["Subject"] = Header(f"[盘后日报 {date}] top / meitian / ranker-brake ({ready}/3 就绪)", "utf-8")
+          css = "<style>body{font-family:sans-serif;color:#222;line-height:1.6}table{border-collapse:collapse;width:100%;font-size:12px;margin:10px 0}th,td{border:1px solid #ddd;padding:5px 8px;text-align:left}th{background:#f5f5f5}blockquote{margin:8px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb}</style>"
+          sections = [f"<h2>盘后策略日报汇总 · {date}（{ready}/3 就绪）</h2><p>发送时间：{now_bj.strftime('%Y-%m-%d %H:%M:%S')} 北京时间</p>"]
+          attachments = []
+          for short, repo, title, ok, md, url in items:
+              tag = "✅ 当日已就绪" if ok else "⚠️ 未见当日（附 latest.md）"
+              body = markdown.markdown(md, extensions=["tables", "fenced_code"]) if md else "<p>暂未获取到报告</p>"
+              sections.append(f"<hr><h3>{title} — {tag} (<a href='{url}'>原文</a>)</h3>{body}")
+              if md:
+                  attachments.append((f"{short}_{date if ok else 'latest'}.md", md))
+          msg.attach(MIMEText(f"<html><head><meta charset='utf-8'>{css}</head><body>{''.join(sections)}</body></html>", "html", "utf-8"))
+          for fname, md in attachments:
+              att = MIMEApplication(md.encode("utf-8"), _subtype="markdown")
+              att.add_header("Content-Disposition", "attachment", filename=fname)
+              msg.attach(att)
+
+          with smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=30) as s:
+              s.login(SENDER, smtp_pass)
+              s.sendmail(SENDER, TO, msg.as_string())
+          print(f"SUCCESS: sent {ready}/3 reports for {date} to {', '.join(TO)}")
+          PY

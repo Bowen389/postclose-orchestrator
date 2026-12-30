@@ -26,13 +26,12 @@ jobs:
       - run: pip install -q markdown
       - name: Fetch reports and email via QQ SMTP
         env:
-          GH_ACTIONS_PAT: ${{ secrets.GH_ACTIONS_PAT }}
           QQ_SMTP_PASS: ${{ secrets.QQ_SMTP_PASS }}
           INPUT_DATE: ${{ inputs.date }}
           INPUT_WAIT: ${{ inputs.wait_seconds || '300' }}
         run: |
           python3 - <<'PY'
-          import base64, datetime as dt, json, os, smtplib, sys, time, urllib.error, urllib.request
+          import datetime as dt, os, smtplib, sys, time, urllib.error, urllib.request
           import markdown
           from email.header import Header
           from email.mime.application import MIMEApplication
@@ -42,50 +41,45 @@ jobs:
           SENDER = "846944611@qq.com"
           TO = ["846944611@qq.com", "568774709@qq.com"]
           REPOS = [
-              ("top", "Bowen389/top", "scan.yml", "TOP · 六策略盘后预选"),
-              ("meitian", "Bowen389/meitian", "daily.yml", "MEITIAN · 机构净买/FORE/龙空龙"),
-              ("ranker-brake", "Bowen389/ranker-brake", "brake.yml", "RANKER-BRAKE · 策略温度刹车"),
+              ("top", "Bowen389/top", "TOP · 六策略盘后预选"),
+              ("meitian", "Bowen389/meitian", "MEITIAN · 机构净买/FORE/龙空龙"),
+              ("ranker-brake", "Bowen389/ranker-brake", "RANKER-BRAKE · 策略温度刹车"),
           ]
 
-          def gh_get(path, token):
-              for tok in ([token, ""] if token else [""]):
-                  hdr = {"Accept": "application/vnd.github+json", "User-Agent": "daily-mail"}
-                  if tok: hdr["Authorization"] = f"Bearer {tok}"
-                  try:
-                      with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com{path}", headers=hdr), timeout=20) as r:
-                          return r.status, json.loads(r.read().decode())
-                  except urllib.error.HTTPError as e:
-                      if tok and e.code in (401, 403): continue
-                      return e.code, None
-                  except Exception:
-                      return -1, None
-              return -1, None
-
-          def get_md(repo, path, token):
-              st, d = gh_get(f"/repos/{repo}/contents/{path}?ref=main", token)
-              if st == 200 and isinstance(d, dict) and "content" in d:
-                  return True, base64.b64decode(d["content"]).decode("utf-8", "replace"), d.get("html_url", "")
-              return False, "", f"https://github.com/{repo}/blob/main/{path}"
+          def fetch_raw(repo, path):
+              url = f"https://raw.githubusercontent.com/{repo}/main/{path}?t={int(time.time())}"
+              req = urllib.request.Request(url, headers={"User-Agent": "daily-mail", "Cache-Control": "no-cache"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, ""
+              except Exception as e:
+                  print(f"WARN {repo}/{path}: {e}")
+                  return -1, ""
 
           smtp_pass = os.environ.get("QQ_SMTP_PASS", "").strip()
-          if not smtp_pass: sys.exit("ERROR: QQ_SMTP_PASS secret missing")
-          token = os.environ.get("GH_ACTIONS_PAT", "").strip()
+          if not smtp_pass:
+              sys.exit("ERROR: QQ_SMTP_PASS secret missing")
           now_bj = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
           date = os.environ.get("INPUT_DATE", "").strip() or now_bj.strftime("%Y-%m-%d")
           deadline = time.time() + int(os.environ.get("INPUT_WAIT", "300") or 300)
 
           while True:
-              items, wait = [], False
-              for short, repo, wf, title in REPOS:
-                  ok, md, url = get_md(repo, f"reports/{date}.md", token)
-                  _, rdata = gh_get(f"/repos/{repo}/actions/workflows/{wf}/runs?per_page=1", token)
-                  run_st = (rdata or {}).get("workflow_runs", [{}])[0].get("status", "")
-                  if not ok or run_st in ("queued", "in_progress"): wait = True
-                  items.append([short, repo, title, ok, md, url])
-              if not wait or time.time() >= deadline:
+              items = []
+              for short, repo, title in REPOS:
+                  st, md = fetch_raw(repo, f"reports/{date}.md")
+                  ok = st == 200 and bool(md.strip())
+                  blob_url = f"https://github.com/{repo}/blob/main/reports/{date}.md"
+                  items.append([short, repo, title, ok, md, blob_url, st])
+              if all(x[3] for x in items) or time.time() >= deadline:
                   for it in items:
                       if not it[3]:
-                          _, it[4], it[5] = get_md(it[1], "reports/latest.md", token)
+                          fb_st, fb_md = fetch_raw(it[1], "reports/latest.md")
+                          if fb_st == 200 and fb_md.strip():
+                              it[4] = fb_md
+                              it[5] = f"https://github.com/{it[1]}/blob/main/reports/latest.md"
+                      print(f"[{it[0]}] ok={it[3]} http={it[6]} chars={len(it[4])}")
                   break
               time.sleep(min(20, max(1, int(deadline - time.time()))))
 
@@ -96,7 +90,7 @@ jobs:
           css = "<style>body{font-family:sans-serif;color:#222;line-height:1.6}table{border-collapse:collapse;width:100%;font-size:12px;margin:10px 0}th,td{border:1px solid #ddd;padding:5px 8px;text-align:left}th{background:#f5f5f5}blockquote{margin:8px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb}</style>"
           sections = [f"<h2>盘后策略日报汇总 · {date}（{ready}/3 就绪）</h2><p>发送时间：{now_bj.strftime('%Y-%m-%d %H:%M:%S')} 北京时间</p>"]
           attachments = []
-          for short, repo, title, ok, md, url in items:
+          for short, repo, title, ok, md, url, _ in items:
               tag = "✅ 当日已就绪" if ok else "⚠️ 未见当日（附 latest.md）"
               body = markdown.markdown(md, extensions=["tables", "fenced_code"]) if md else "<p>暂未获取到报告</p>"
               sections.append(f"<hr><h3>{title} — {tag} (<a href='{url}'>原文</a>)</h3>{body}")

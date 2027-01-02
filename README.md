@@ -1,6 +1,8 @@
-# postclose-orchestrator
+# postclose-orchestrator（APEX-Quant 3+1 总控与每日决策邮件）
 
-A 股 17 个盘的**唯一外部开关**。不选股、不算账，只做一件事：看哪些包缺当日盘后产物，缺的立刻 `workflow_dispatch`，然后回查 run 有没有真的起来。
+> 📘 **全部策略规则总合集**：见本仓 [APEX_STRATEGIES.md](./APEX_STRATEGIES.md)（7 大正交柱、15 个活跃策略/子引擎完整选股条件、触发价区、止损退出与统一口径历史实证参数 + 退役策略归档索引）。
+
+A 股 APEX-Quant **3 核心仓**（`ortho` / `meitian` / `ranker-brake`）的**唯一外部开关与每日盘后 30 秒决策邮件入口**。不选股、不算账，负责两件事：① 盘后检测缺产物并两波次 `workflow_dispatch`（第一波 `ortho`/`meitian` → 第二波 `ranker-brake`）；② 汇总生成带内联胜率/夏普/回撤徽章和 APEX-ETF 双核合并持仓表的 HTML 决策邮件。
 
 ## 为什么要它
 2026-11-20 / 11-23 两次实测：这个账号的 Actions `on.schedule` 被整段延迟 6~10 小时（11-23 周一 17:00 档实际落地 17:22–17:41，另有 9 个仓 17:59 前一次 run 都没有）。所以"准点"这件事没法靠再加几条 cron 解决 —— 只能把判定和触发放到一次可被随时唤起的调用里。

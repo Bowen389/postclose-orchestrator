@@ -1,6 +1,9 @@
-name: 每日盘后日报邮件（top / meitian / ranker-brake）
+name: APEX 每日盘后决策邮件（ortho / meitian / ranker-brake）
 
 on:
+  schedule:
+    # 北京时间工作日 18:55 自动发送（三大核心仓 18:00~18:35 跑完后自动汇总；节假日脚本内自动跳过）
+    - cron: '55 10 * * 1-5'
   workflow_dispatch:
     inputs:
       date:
@@ -11,99 +14,44 @@ on:
         description: '报告未就绪时最多等待秒数'
         required: false
         default: '300'
+      dry_run:
+        description: '仅试跑渲染不发邮件'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: apex-daily-email
+  cancel-in-progress: false
 
 jobs:
   send-email:
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    env:
+      TZ: Asia/Shanghai
+      PYTHONUTF8: '1'
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: pip install -q markdown
-      - name: Fetch reports and email via QQ SMTP
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Build APEX executive digest and email via QQ SMTP
         env:
           QQ_SMTP_PASS: ${{ secrets.QQ_SMTP_PASS }}
           INPUT_DATE: ${{ inputs.date }}
           INPUT_WAIT: ${{ inputs.wait_seconds || '300' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          python3 - <<'PY'
-          import datetime as dt, os, smtplib, sys, time, urllib.error, urllib.request
-          import markdown
-          from email.header import Header
-          from email.mime.application import MIMEApplication
-          from email.mime.multipart import MIMEMultipart
-          from email.mime.text import MIMEText
-
-          SENDER = "846944611@qq.com"
-          TO = ["846944611@qq.com", "568774709@qq.com"]
-          REPOS = [
-              ("top", "Bowen389/top", "TOP · 六策略盘后预选"),
-              ("meitian", "Bowen389/meitian", "MEITIAN · 机构净买/FORE/龙空龙"),
-              ("ranker-brake", "Bowen389/ranker-brake", "RANKER-BRAKE · 策略温度刹车"),
-          ]
-
-          def fetch_raw(repo, path):
-              url = f"https://raw.githubusercontent.com/{repo}/main/{path}?t={int(time.time())}"
-              req = urllib.request.Request(url, headers={"User-Agent": "daily-mail", "Cache-Control": "no-cache"})
-              try:
-                  with urllib.request.urlopen(req, timeout=20) as r:
-                      return r.status, r.read().decode("utf-8", "replace")
-              except urllib.error.HTTPError as e:
-                  return e.code, ""
-              except Exception as e:
-                  print(f"WARN {repo}/{path}: {e}")
-                  return -1, ""
-
-          smtp_pass = os.environ.get("QQ_SMTP_PASS", "").strip()
-          if not smtp_pass:
-              sys.exit("ERROR: QQ_SMTP_PASS secret missing")
-          now_bj = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
-          date = os.environ.get("INPUT_DATE", "").strip() or now_bj.strftime("%Y-%m-%d")
-          deadline = time.time() + int(os.environ.get("INPUT_WAIT", "300") or 300)
-
-          while True:
-              items = []
-              for short, repo, title in REPOS:
-                  st, md = fetch_raw(repo, f"reports/{date}.md")
-                  ok = st == 200 and bool(md.strip())
-                  blob_url = f"https://github.com/{repo}/blob/main/reports/{date}.md"
-                  items.append([short, repo, title, ok, md, blob_url, st])
-              if all(x[3] for x in items) or time.time() >= deadline:
-                  for it in items:
-                      if not it[3]:
-                          fb_st, fb_md = fetch_raw(it[1], "reports/latest.md")
-                          if fb_st == 200 and fb_md.strip():
-                              it[4] = fb_md
-                              it[5] = f"https://github.com/{it[1]}/blob/main/reports/latest.md"
-                      print(f"[{it[0]}] ok={it[3]} http={it[6]} chars={len(it[4])}")
-                  break
-              time.sleep(min(20, max(1, int(deadline - time.time()))))
-
-          ready = sum(1 for x in items if x[3])
-          msg = MIMEMultipart("mixed")
-          msg["From"], msg["To"] = SENDER, ", ".join(TO)
-          msg["Subject"] = Header(f"[盘后日报 {date}] top / meitian / ranker-brake ({ready}/3 就绪)", "utf-8")
-          css = "<style>body{font-family:sans-serif;color:#222;line-height:1.6}table{border-collapse:collapse;width:100%;font-size:12px;margin:10px 0}th,td{border:1px solid #ddd;padding:5px 8px;text-align:left}th{background:#f5f5f5}blockquote{margin:8px 0;padding:8px 12px;background:#f8fafc;border-left:3px solid #2563eb}</style>"
-          sections = [f"<h2>盘后策略日报汇总 · {date}（{ready}/3 就绪）</h2><p>发送时间：{now_bj.strftime('%Y-%m-%d %H:%M:%S')} 北京时间</p>"]
-          attachments = []
-          for short, repo, title, ok, md, url, _ in items:
-              tag = "✅ 当日已就绪" if ok else "⚠️ 未见当日（附 latest.md）"
-              body = markdown.markdown(md, extensions=["tables", "fenced_code"]) if md else "<p>暂未获取到报告</p>"
-              sections.append(f"<hr><h3>{title} — {tag} (<a href='{url}'>原文</a>)</h3>{body}")
-              if md:
-                  attachments.append((f"{short}_{date if ok else 'latest'}.md", md))
-          msg.attach(MIMEText(f"<html><head><meta charset='utf-8'>{css}</head><body>{''.join(sections)}</body></html>", "html", "utf-8"))
-          for fname, md in attachments:
-              att = MIMEApplication(md.encode("utf-8"), _subtype="markdown")
-              att.add_header("Content-Disposition", "attachment", filename=fname)
-              msg.attach(att)
-
-          with smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=30) as s:
-              s.login(SENDER, smtp_pass)
-              s.sendmail(SENDER, TO, msg.as_string())
-          print(f"SUCCESS: sent {ready}/3 reports for {date} to {', '.join(TO)}")
-          PY
+          args=(--wait-seconds "$INPUT_WAIT" --out /tmp/apex_email_preview.html)
+          if [ -n "$INPUT_DATE" ]; then args+=(--date "$INPUT_DATE" --skip-holiday-check); fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then args+=(--skip-holiday-check); fi
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          python3 -u scripts/build_daily_email.py "${args[@]}"
